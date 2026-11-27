@@ -47,6 +47,7 @@ Exit codes:
 """
 
 import argparse
+from itertools import groupby
 import json
 import os
 import re
@@ -133,14 +134,32 @@ def section_above(headings, page, y):
     return ""
 
 
+def caption_order(doc, caps):
+    """Read left then right columns between full-width captions, not by figure number."""
+    by_height = sorted(caps, key=lambda c: (c["page"], c["rect"].y0, c["rect"].x0))
+    for page, items in groupby(by_height, key=lambda c: c["page"]):
+        mid = doc[page - 1].rect.width / 2
+        right = []
+        for cap in items:
+            rect = cap["rect"]
+            if rect.x0 >= mid:
+                right.append(cap)
+                continue
+            if rect.x1 > mid:
+                yield from right
+                right.clear()
+            yield cap
+        yield from right
+
+
 def source_anchors(pdf_path):
-    """{fig_num: {...}} from the source PDF, ordered by page then y."""
+    """Source caption anchors in the paper's reading order."""
     with pymupdf.open(pdf_path) as doc:
         caps = extract_paper.figure_captions(doc)
         body = body_size(doc)
         heads = headings_by_page(doc, body)
         rows = []
-        for cap in caps:
+        for cap in caption_order(doc, caps):
             rows.append({
                 "figure": cap["num"],
                 "page": cap["page"],
@@ -148,7 +167,6 @@ def source_anchors(pdf_path):
                 "section": section_above(heads, cap["page"], cap["rect"].y0),
                 "caption": " ".join(cap["text"].split()),
             })
-    rows.sort(key=lambda r: (r["page"], r["y"]))
     return rows, bool(heads)
 
 
@@ -295,7 +313,11 @@ def main():
             return 1
 
     src, sections_found = source_anchors(args.source_pdf)
-    zh, md_text, total_images = translation_anchors(args.md)
+    try:
+        zh, md_text, total_images = translation_anchors(args.md)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     zh_figs = {row["figure"] for row in zh}
     page_note = translation_pages(args.pdf, zh, total_images)

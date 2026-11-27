@@ -28,6 +28,7 @@ Exit codes:
 """
 
 import argparse
+import base64
 import os
 import re
 import shutil
@@ -36,6 +37,8 @@ import sys
 import tempfile
 import urllib.parse
 from pathlib import Path
+
+from inline_images import image_spans
 
 BROWSERS = [
     # Windows
@@ -183,68 +186,31 @@ def strip_md_toc(text: str) -> tuple:
     return out, bool(n)
 
 
-def _image_spans(line: str):
-    """Yield (dest_start, dest_end) for every ![alt](dest) on one line.
-
-    Hand-rolled instead of a regex because both halves nest: captions carry
-    [brackets] and (parentheses), and the destination may itself contain
-    parentheses. Bracket-match the alt text, then paren-match the target.
-    """
-    i = 0
-    while True:
-        i = line.find("![", i)
-        if i < 0:
-            return
-        j, depth = i + 2, 1
-        while j < len(line) and depth:
-            if line[j] == "[":
-                depth += 1
-            elif line[j] == "]":
-                depth -= 1
-            j += 1
-        if depth or j >= len(line) or line[j] != "(":
-            i += 2
-            continue
-        start = j + 1
-        k, depth = start, 1
-        while k < len(line) and depth:
-            if line[k] == "(":
-                depth += 1
-            elif line[k] == ")":
-                depth -= 1
-            k += 1
-        if depth:                      # unbalanced: fall back to the last ')'
-            k = line.rfind(")") + 1
-            if k <= start:
-                i = start
-                continue
-        yield start, k - 1
-        i = k
-
-
-def safe_image_paths(text: str) -> tuple:
-    """Wrap image destinations pandoc would mis-parse in <angle brackets>.
-
-    A bare `![](dir with spaces/x.png)` ends at the FIRST space as far as
-    CommonMark is concerned, so the line stops being an image and the picture
-    is dropped from the PDF with no warning at all. Pointy-bracket
-    destinations are the spec's own escape hatch and also cover stray
-    parentheses. Applied to a temp copy only; the user's file is untouched.
-
-    Returns (text, [destinations that were wrapped]).
-    """
-    fixed, out = [], []
+def prepare_images(text: str, tmp: Path) -> tuple:
+    """Keep megabytes of base64 out of pandoc's Markdown parser; HTML still embeds them."""
+    fixed, count, wrapped = [], 0, 0
     for line in text.split("\n"):
-        for start, end in reversed(list(_image_spans(line))):
+        for start, end in reversed(list(image_spans(line))):
+            count += 1
             dest = line[start:end]
+            inline = re.match(r"^data:image/(png|jpeg|gif|webp);base64,", dest)
+            if inline:
+                path = tmp / f"embedded-{count}.{inline[1]}"
+                try:
+                    payload = base64.b64decode(dest[inline.end():], validate=True)
+                except ValueError as exc:
+                    raise ValueError(f"invalid base64 in image {count}") from exc
+                path.write_bytes(payload)
+                line = line[:start] + "<" + path.as_posix() + ">" + line[end:]
+                continue
             bare = dest.split(" \"")[0].split(" '")[0].strip()
             if bare.startswith("<") or not (" " in bare or "(" in bare
                                             or ")" in bare):
                 continue
-            line = f"{line[:start]}<{bare}>{line[end:]}"
-            out.append(bare)
+            line = line[:start] + dest.replace(bare, f"<{bare}>", 1) + line[end:]
+            wrapped += 1
         fixed.append(line)
-    return "\n".join(fixed), out
+    return "\n".join(fixed), count, wrapped
 
 
 def tidy_toc(html: str) -> tuple:
@@ -281,6 +247,19 @@ def tidy_toc(html: str) -> tuple:
 
 
 def find_browser():
+    shell = shutil.which("chrome-headless-shell")
+    if shell:
+        return shell
+    if sys.platform == "win32":
+        cache = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+        if not cache and os.environ.get("LOCALAPPDATA"):
+            cache = Path(os.environ["LOCALAPPDATA"]) / "ms-playwright"
+        if cache and Path(cache).is_absolute():
+            shells = Path(cache).glob("chromium_headless_shell-*/*/chrome-headless-shell.exe")
+            installed = [(int(p.parents[1].name.rsplit("-", 1)[1]), p) for p in shells
+                         if p.parents[1].name.rsplit("-", 1)[1].isdigit() and p.is_file()]
+            if installed:
+                return str(max(installed)[1])
     for p in BROWSERS:
         if os.path.exists(p):
             return p
@@ -323,7 +302,20 @@ def main():
         print("ERROR: no Chrome/Edge found for PDF rendering.", file=sys.stderr)
         return 1
 
-    tmp = Path(tempfile.mkdtemp(prefix="md2pdf_"))
+    if md == out:
+        print("ERROR: PDF output cannot replace the input Markdown.", file=sys.stderr)
+        return 1
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="md2pdf_", dir=out.parent,
+                                         ignore_cleanup_errors=True) as tmp:
+            return render(md, out, args, browser, Path(tmp))
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f"ERROR: PDF rendering failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def render(md, out, args, browser, tmp):
     css_file = tmp / "style.css"
     css_file.write_text(
         CSS.format(body_font=FONTS[args.font], head_font=HEAD_FONT),
@@ -335,14 +327,10 @@ def main():
     # the same copy - pandoc drops such images silently otherwise. The user's
     # file is never touched.
     src_text = md.read_text(encoding="utf-8")
-    stripped, had_md_toc = strip_md_toc(src_text)
-    stripped, wrapped = safe_image_paths(stripped)
-    md_images = sum(len(list(_image_spans(l))) for l in stripped.split("\n"))
-    src = md
-    if had_md_toc or wrapped:
-        src = tmp / md.name
-        with open(src, "w", encoding="utf-8", newline="\n") as f:
-            f.write(stripped)
+    stripped, _ = strip_md_toc(src_text)
+    stripped, md_images, wrapped = prepare_images(stripped, tmp)
+    src = tmp / "input.md"
+    src.write_text(stripped, encoding="utf-8", newline="\n")
 
     # Markdown -> self-contained HTML (images become data URIs).
     # pagetitle, not title: title makes pandoc emit a <header> block that the
@@ -378,8 +366,10 @@ def main():
         print("       pandoc could not parse or could not find some of them.",
               file=sys.stderr)
         for line in stripped.split("\n"):
-            for start, end in _image_spans(line):
+            for start, end in image_spans(line):
                 dest = line[start:end].strip().strip("<>")
+                if dest.startswith("data:"):
+                    continue
                 # a hand-written path may already be percent-encoded
                 probe = urllib.parse.unquote(dest)
                 if dest and not (md.parent / probe).exists():
@@ -388,8 +378,7 @@ def main():
 
     toc_entries = toc_dropped = 0
     if args.toc:
-        page = html.read_text(encoding="utf-8")
-        page, toc_entries, toc_dropped = tidy_toc(page)
+        page, toc_entries, toc_dropped = tidy_toc(page_html)
         with open(html, "w", encoding="utf-8", newline="\n") as f:
             f.write(page)
 
@@ -397,21 +386,22 @@ def main():
     # decoding before the page is printed. generate-pdf-document-outline
     # builds the bookmark tree from h1-h6; unknown switches are ignored by
     # older builds, so it is safe to pass unconditionally.
-    out.parent.mkdir(parents=True, exist_ok=True)
     outline_flag = ["--generate-pdf-document-outline"] if args.toc else []
-    for headless in ("--headless=new", "--headless"):
+    for attempt, headless in enumerate(("--headless=new", "--headless")):
+        printed = tmp / f"output-{attempt}.pdf"
         r = subprocess.run([
-            browser, headless, "--disable-gpu", "--no-sandbox",
+            browser, headless, "--disable-gpu", f"--user-data-dir={tmp / 'profile'}",
             "--no-pdf-header-footer", "--virtual-time-budget=20000",
             *outline_flag,
-            f"--print-to-pdf={out}", html.as_uri(),
+            f"--print-to-pdf={printed}", html.as_uri(),
         ], capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=180)
-        if out.exists():
-            break
-
-    if not out.exists():
-        print("ERROR: browser produced no PDF.", file=sys.stderr)
+        if r.returncode == 0 and printed.is_file():
+            with printed.open("rb") as f:
+                if f.read(5) == b"%PDF-":
+                    break
+    else:
+        print("ERROR: browser produced no new PDF.", file=sys.stderr)
         print((r.stderr or "")[-800:], file=sys.stderr)
         return 1
 
@@ -419,20 +409,20 @@ def main():
     outline = None
     try:
         import fitz
-        with fitz.open(out) as d:
+        with fitz.open(printed) as d:
             pages = len(d)
             outline = len(d.get_toc())
-    except Exception:
+            if not pages:
+                raise ValueError("browser produced an empty PDF")
+    except ImportError:
         pass
-
-    if not args.keep_html:
-        shutil.rmtree(tmp, ignore_errors=True)
+    printed.replace(out)
 
     print(f"pdf    : {out}")
     print(f"size   : {out.stat().st_size / 1024 / 1024:.1f} MB")
     print(f"pages  : {pages}")
     print(f"images : {embedded} embedded"
-          + (f" ({len(wrapped)} path(s) auto-wrapped)" if wrapped else ""))
+          + (f" ({wrapped} path(s) auto-wrapped)" if wrapped else ""))
     print(f"font   : {args.font}")
     if not args.toc:
         print("toc    : off (--no-toc)")

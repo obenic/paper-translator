@@ -77,8 +77,8 @@ REFERENCE_RE = re.compile(
 # Headings whose section is not translated.
 SKIP_SECTION_RE = re.compile(
     r"^\s*(?:\d+\.?\s*)?(References|Bibliography|Acknowledge?ments?|"
-    r"Declaration of competing interest|CRediT|Data availability|"
-    r"Funding|Appendix|Supplementary (data|material))\b", re.I)
+    r"Declaration of competing interests?|CRediT(?: authorship contribution statement)?|"
+    r"Data availability(?: statement)?|Funding|Supplementary (data|materials?))\s*[:.]?\s*$", re.I)
 
 # An image at least this many times wider than tall, sitting above the first
 # caption, is a publisher banner rather than a figure. Measured on 18 real
@@ -204,7 +204,7 @@ def classify(stream):
     only from the NV- spin-" used to become a section heading.
     """
     styled = any(kind == "heading" for kind, _ in stream)
-    records, skipping = [], False
+    records, skip_level = [], 0
     for kind, value in stream:
         if kind == "image":
             records.append({"kind": "image", "media": value})
@@ -212,7 +212,7 @@ def classify(stream):
         level, text = value if kind == "heading" else (0, value)
         cap = CAPTION_START_RE.match(text)
         if SKIP_SECTION_RE.match(text):
-            skipping = True
+            skip_level = level or 1
             records.append({"kind": "heading", "text": text, "translate": False,
                             "level": level or 1, "section": "skip"})
             continue
@@ -223,7 +223,10 @@ def classify(stream):
             records.append({"kind": "caption", "text": text, "translate": True,
                             "figure": int(cap.group(1))})
             continue
-        if skipping:
+        if skip_level and ((level and level <= skip_level) or
+                           re.match(r"^appendix(?:\s+[A-Z0-9]\b|\s*[:.]|\s*$)", text, re.I)):
+            skip_level = 0
+        if skip_level:
             records.append({"kind": "text", "text": text, "translate": False,
                             "section": "skip"})
             continue

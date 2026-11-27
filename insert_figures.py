@@ -43,12 +43,8 @@ import sys
 
 IMAGE_RE = re.compile(r"^!\[(?P<alt>.*)\]\((?P<path>[^)]*)\)\s*$", re.S)
 HEADING_RE = re.compile(r"^#{1,6}\s")
-# A COMPLETE fenced block as split_chunks hands it over: same fence at both
-# ends. Display formulas in this skill's output are written this way. Matching
-# only complete blocks matters - a fence containing a blank line arrives as
-# several chunks, and carrying past just the opening one would drop the figure
-# inside the code block.
-FENCE_BLOCK = re.compile(r"^(```|~~~).*\1\s*$", re.S)
+DISPLAY_START = re.compile(
+    r"^ {0,3}(?:(?P<single>\$\$.+\$\$)[ \t]*$|(?P<fence>`{3,}|~{3,}|\$\$(?=[ \t]*$)))", re.M)
 # "图 2" / "图2a" / "Fig. 2" / "Figure 2b" - but not "图 20" when looking for 2.
 NUM_IN_TEXT = r"(?:图|图表|Fig(?:ure)?\.?)\s*{n}(?![0-9])"
 # A supplementary reference is not a mention of the main figure. Missing this
@@ -60,8 +56,34 @@ FIG_IN_PATH = re.compile(r"fig(?:ure)?[_\-]?(\d{1,2})", re.I)
 
 
 def split_chunks(text):
-    """Blank-line separated chunks, keeping their order."""
-    return [c for c in re.split(r"\n\s*\n", text.replace("\r\n", "\n"))]
+    """Split paragraphs without breaking fenced code or display math on blank lines."""
+    chunks, buf, fence = [], [], ""
+    for line in text.splitlines():
+        if fence:
+            buf.append(line)
+            end = line.strip()
+            if end == fence or (fence[0] in "`~" and len(end) >= len(fence)
+                                and not end.strip(fence[0])):
+                chunks.append("\n".join(buf))
+                buf, fence = [], ""
+        elif match := DISPLAY_START.match(line):
+            if buf:
+                chunks.append("\n".join(buf))
+                buf = []
+            if match["single"]:
+                chunks.append(line)
+            else:
+                buf, fence = [line], match["fence"]
+        elif line.strip():
+            buf.append(line)
+        elif buf:
+            chunks.append("\n".join(buf))
+            buf = []
+    if fence:
+        raise ValueError(f"unclosed {fence} block")
+    if buf:
+        chunks.append("\n".join(buf))
+    return chunks
 
 
 def figure_number(chunk):
@@ -117,14 +139,13 @@ def drop_empty_figure_section(chunks):
     return out
 
 
-def mention_index(chunks, num, taken):
-    """First body chunk mentioning figure `num`, skipping ones already used."""
+def mention_index(chunks, num):
+    """First body chunk mentioning figure `num`; one paragraph can cite several."""
     pattern = re.compile(NUM_IN_TEXT.format(n=num))
     for i, chunk in enumerate(chunks):
         stripped = chunk.strip()
-        if not stripped or HEADING_RE.match(stripped) or IMAGE_RE.match(stripped):
-            continue
-        if i in taken:
+        if (not stripped or HEADING_RE.match(stripped) or IMAGE_RE.match(stripped)
+                or DISPLAY_START.match(chunk)):
             continue
         for m in pattern.finditer(stripped):
             if SUPPLEMENTARY_BEFORE.search(stripped[max(0, m.start() - 14):m.start()]):
@@ -142,11 +163,11 @@ def carry_past_display_block(chunks, idx):
     sentence is not. Real case: Fig 3's first mention is the sentence that
     introduces equation (1).
 
-    Only fenced blocks are carried, and only when the paragraph actually runs
+    Only display blocks are carried, and only when the paragraph actually runs
     into them (no blank-line-separated prose in between, which split_chunks
     already guarantees), so a figure never drifts past unrelated content.
     """
-    while idx + 1 < len(chunks) and FENCE_BLOCK.match(chunks[idx + 1].strip()):
+    while idx + 1 < len(chunks) and DISPLAY_START.match(chunks[idx + 1]):
         idx += 1
     return idx
 
@@ -155,14 +176,13 @@ def relocate(text):
     """Move every figure block to its first mention. Returns (md, report)."""
     chunks, blocks = collect_blocks(split_chunks(text))
     chunks = drop_empty_figure_section(chunks)
-    report, taken, placed = [], set(), {}
+    report, placed = [], {}
 
     for num in sorted(blocks):
-        idx = mention_index(chunks, num, taken)
+        idx = mention_index(chunks, num)
         if idx is None:
             report.append({"figure": num, "placed": False, "after": None})
             continue
-        taken.add(idx)
         at = carry_past_display_block(chunks, idx)
         placed.setdefault(at, []).append(num)
         report.append({
@@ -230,7 +250,11 @@ def main():
         text = f.read()
 
     before = len(re.findall(r"^!\[", text, re.M))
-    result, report = relocate(text)
+    try:
+        result, report = relocate(text)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     after = len(re.findall(r"^!\[", result, re.M))
 
     if before != after:
